@@ -255,15 +255,16 @@ app.use(helmet({
 
 // CORS - Allow multiple origins
 const allowedOrigins = [
-  process.env.FRONTEND_URL,
+  process.env.FRONTEND_URL?.replace(/\/$/, ''),
   'http://localhost:3000',
-  'https://multiauth-system-frontend.vercel.app/' // Will update this later
-];
+  'https://multiauth-system-frontend.vercel.app'
+].filter(Boolean);
 
-app.use(cors({
+const corsOptions = {
   origin: function (origin, callback) {
     if (!origin) return callback(null, true);
-    if (allowedOrigins.indexOf(origin) !== -1) {
+    const normalizedOrigin = origin.replace(/\/$/, '');
+    if (allowedOrigins.includes(normalizedOrigin)) {
       callback(null, true);
     } else {
       callback(null, true); // Allow all for now
@@ -272,7 +273,10 @@ app.use(cors({
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
-}));
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 app.use(morgan('dev'));
 app.use(express.json());
@@ -280,33 +284,52 @@ app.use(express.urlencoded({ extended: true }));
 
 // MongoDB connection with caching for serverless
 let cachedDb = null;
+let cachedPromise = null;
 
 async function connectToDatabase() {
   if (cachedDb && mongoose.connection.readyState === 1) {
-    console.log('Using cached database connection');
     return cachedDb;
   }
 
-  try {
+  if (!process.env.MONGODB_URI) {
+    throw new Error('MONGODB_URI environment variable is not defined');
+  }
+
+  if (!cachedPromise) {
     console.log('Creating new database connection...');
-    const connection = await mongoose.connect(process.env.MONGODB_URI, {
+    cachedPromise = mongoose.connect(process.env.MONGODB_URI, {
       useNewUrlParser: true,
       useUnifiedTopology: true,
       serverSelectionTimeoutMS: 10000,
       socketTimeoutMS: 45000,
+    }).then((connection) => {
+      cachedDb = connection;
+      console.log('✅ MongoDB connected successfully');
+      return connection;
+    }).catch((err) => {
+      cachedPromise = null;
+      console.error('❌ MongoDB connection error:', err);
+      throw err;
     });
-
-    cachedDb = connection;
-    console.log('✅ MongoDB connected successfully');
-    return connection;
-  } catch (err) {
-    console.error('❌ MongoDB connection error:', err);
-    throw err;
   }
+
+  return cachedPromise;
 }
 
-// Initialize connection
-connectToDatabase();
+// Ensure database connection before handling /api routes
+app.use('/api', async (req, res, next) => {
+  if (req.method === 'OPTIONS') return next();
+  try {
+    await connectToDatabase();
+    next();
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      message: 'Database connection failed',
+      error: err.message
+    });
+  }
+});
 
 // Routes
 app.use('/api/auth', authRoutes);
@@ -331,12 +354,20 @@ app.get('/', (req, res) => {
 });
 
 // Health check
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
+  let dbError = null;
+  try {
+    await connectToDatabase();
+  } catch (err) {
+    dbError = err.message;
+  }
+
   res.json({ 
     status: 'OK', 
     timestamp: new Date().toISOString(),
     service: 'Role Permission System API',
-    mongodb: mongoose.connection.readyState === 1 ? 'Connected' : 'Disconnected'
+    mongodb: mongoose.connection.readyState === 1 ? 'Connected' : 'Disconnected',
+    ...(dbError ? { dbError } : {})
   });
 });
 
